@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+state/
+cache/
+results/
+.pytest_out.txt
+.tmp*
+*.out
+*.out.err
+.sdd/tmp/
+logs/
+.sdd/
+
+tmp_probe_plain/
+.tmp_*/
+

@@ -1,0 +1,6 @@
+{
+  "status_code": 200,
+  "data": {
+    "content": "{\"stage_name\":\"mem_demkni_1\",\"opers\":[],\"actions\":[{\"type\":\"SpeedUp\"}]}"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "status_code": 200,
+  "data": [
+    {
+      "level_id": "main/06-07",
+      "stage_id": "main_06-07",
+      "cat_one": "主题曲",
+      "cat_two": "第六章",
+      "cat_three": "",
+      "name": "局部坏死"
+    },
+    {
+      "level_id": "main/06-07#f#",
+      "stage_id": "main_06-07#f#",
+      "cat_one": "主题曲",
+      "cat_two": "第六章",
+      "cat_three": "突袭",
+      "name": "局部坏死"
+    },
+    {
+      "level_id": "obt/memory/level_memory_demkni_1",
+      "stage_id": "mem_demkni_1",
+      "cat_one": "悖论模拟",
+      "cat_two": "重装",
+      "cat_three": "塞雷娅",
+      "name": "死路"
+    }
+  ]
+}

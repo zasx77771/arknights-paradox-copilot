@@ -1,0 +1,5 @@
+# 依赖（Python 3.10+）
+# 说明：rapidocr_onnxruntime 会一并带入 onnxruntime 与 opencv-python
+rapidocr_onnxruntime>=1.4.0
+Pillow>=9.0
+numpy>=1.19
