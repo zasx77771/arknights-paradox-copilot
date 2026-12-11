@@ -29,6 +29,8 @@ from arktools.paradox.adb import AdbDriver  # noqa: E402
 from arktools.paradox.geometry import Scale  # noqa: E402
 from arktools.paradox.ocrgrid import run_ocr, analyze_status_grid  # noqa: E402
 from arktools.paradox.nav import decide_nav_action, DANGER_MARKERS  # noqa: E402
+from arktools.paradox.retry import count_attempt, order_failed  # noqa: E402
+from arktools.paradox.skip_store import load_skip, save_skip, add_skip, remove_skip  # noqa: E402
 from arktools.prts.level_catalog import load_catalog  # noqa: E402
 from arktools.prts.copilot_repo import first_matching_copilot_id, get_copilot  # noqa: E402
 from arktools.maa.runner import MaaRunner  # noqa: E402
@@ -284,8 +286,12 @@ def main():
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--adb", default=r"D:\Program Files\Netease\MuMu\nx_main\adb.exe")
     ap.add_argument("--serial", default="127.0.0.1:16384")
-    ap.add_argument("--max", type=int, default=1)
+    ap.add_argument("--max", type=int, default=1, help="-1 表示一直打到没有未通过为止")
     ap.add_argument("--run-timeout", type=float, default=600.0)
+    ap.add_argument("--skip-file", default=os.path.join(ROOT, "state", "paradox_skip.json"),
+                    help="持久化跳过名单路径（默认 state/paradox_skip.json）")
+    ap.add_argument("--retry-skipped", action="store_true",
+                    help="带上则包含名单内干员重试（不再预跳过名单）")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -314,12 +320,35 @@ def main():
             cells = grid_cells(d, gp)
 
     skip = set()
+    skip_data = load_skip(args.skip_file)  # 持久化跳过名单（跨运行）
+    # 默认：名单内的 stage_id 预跳过；--retry-skipped 时不预跳过（重新尝试）
+    skip_ids = set() if args.retry_skipped else set(skip_data.keys())
+    attempts = {}
     records = []
-    for _ in range(args.max):
-        failed = [c for c in cells if c["status"] == "未通过" and (c["row"], c["col"]) not in skip]
+    processed = 0
+    iterations = 0
+
+    def _fail(stage_id, row, col, operator=None):
+        # 登记一次失败：stage_id 已知时按 stage_id 计次（跨位置严格重试），否则按 (row,col) 计次
+        key = stage_id if stage_id else ("pos", row, col)
+        if count_attempt(attempts, key):
+            if stage_id:
+                skip_ids.add(stage_id)
+                add_skip(skip_data, stage_id, operator)
+                save_skip(args.skip_file, skip_data)
+            skip.add((row, col))
+
+    while True:
+        if args.max >= 0 and processed >= args.max:
+            break
+        iterations += 1
+        if iterations > 1000:  # 安全上限，防止极端死循环
+            break
+        failed = order_failed(cells, skip)
         if not failed:
             break
         c = failed[0]
+        processed += 1
         y = sc.y(ROW_TAP_Y.get(c["row"], 330))
         rec = {"row": c["row"], "col": c["col"]}
         # 点卡进详情
@@ -328,7 +357,7 @@ def main():
         if not wait_screen(d, det, "detail"):
             rec["error"] = "detail_not_loaded"
             records.append(rec)
-            skip.add((c["row"], c["col"]))
+            _fail(None, c["row"], c["col"])
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
             if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
@@ -346,17 +375,28 @@ def main():
         if not st:
             rec["error"] = "unmatched_operator"
             records.append(rec)
-            skip.add((c["row"], c["col"]))
+            _fail(None, c["row"], c["col"])
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
             if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
                 cells = ensure_paradox_grid(d, sc, gp)
             continue
+        if st.stage_id in skip_ids:
+            # 该干员此前已失败 2 次被放弃：不再开打，标记位置跳过
+            rec["error"] = "skip_retry_exhausted"
+            records.append(rec)
+            skip.add((c["row"], c["col"]))
+            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+            cells = grid_cells(d, gp)
+            if not cells:
+                cells = ensure_paradox_grid(d, sc, gp)
+            processed -= 1  # 进详情读出在名单→退回、不开打，不计入 --max 次数
+            continue
         cid = first_matching_copilot_id(st.stage_id)
         if not cid:
             rec["error"] = "no_copilot"
             records.append(rec)
-            skip.add((c["row"], c["col"]))
+            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
             if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
@@ -381,7 +421,7 @@ def main():
         if not start:
             rec["error"] = "no_start_button"
             records.append(rec)
-            skip.add((c["row"], c["col"]))
+            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
             if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
@@ -404,7 +444,11 @@ def main():
             rec["error"] = str(e)
             rec["success"] = False
         if rec.get("success") is not True:
-            skip.add((c["row"], c["col"]))
+            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
+        if rec.get("success") is True and st and st.stage_id in skip_data:
+            # 本次通过 → 从持久名单移除
+            remove_skip(skip_data, st.stage_id)
+            save_skip(args.skip_file, skip_data)
         back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
         cells = grid_cells(d, gp)
         if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
