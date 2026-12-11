@@ -31,6 +31,7 @@ from arktools.paradox.ocrgrid import run_ocr, analyze_status_grid  # noqa: E402
 from arktools.paradox.nav import decide_nav_action, DANGER_MARKERS  # noqa: E402
 from arktools.paradox.retry import count_attempt, order_failed  # noqa: E402
 from arktools.paradox.skip_store import load_skip, save_skip, add_skip, remove_skip  # noqa: E402
+from arktools.paradox.runlog import format_entry  # noqa: E402
 from arktools.prts.level_catalog import load_catalog  # noqa: E402
 from arktools.prts.copilot_repo import first_matching_copilot_id, get_copilot  # noqa: E402
 from arktools.maa.runner import MaaRunner  # noqa: E402
@@ -295,7 +296,17 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
-    cat = load_catalog()
+    # 加载关卡字典：网络异常重试 3 次，仍失败则清晰退出（不抛裸栈）
+    cat = None
+    for _i in range(3):
+        try:
+            cat = load_catalog()
+            break
+        except Exception as e:
+            if _i == 2:
+                print("加载关卡字典失败(网络)：", e)
+                sys.exit(2)
+            time.sleep(2)
     stages = [s for s in cat.stages if s.is_paradox]
     d = AdbDriver(args.adb, args.serial)
     _sz = os.path.join(STATE, "_sz.png")
@@ -328,14 +339,35 @@ def main():
     processed = 0
     iterations = 0
 
-    def _fail(stage_id, row, col, operator=None):
+    # 日志 / 结果路径与「每张卡即时落盘」写函数（替换原来跑完才写的整段）
+    logdir = os.path.join(ROOT, "logs")
+    os.makedirs(logdir, exist_ok=True)
+    jf = os.path.join(logdir, "paradox_runs.jsonl")
+    lf = os.path.join(logdir, "paradox_runs.log")
+    result_path = os.path.join(STATE, "_run_result.json")
+
+    def _record_once(rec):
+        # 同一个 rec 对象只记一次（防外层兜底重复）
+        if any(r is rec for r in records):
+            return
+        records.append(rec)
+        entry, human = format_entry(rec)
+        with open(jf, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with open(lf, "a", encoding="utf-8") as fh:
+            fh.write(human + "\n")
+        with open(result_path, "w", encoding="utf-8") as fh:
+            json.dump({"records": records}, fh, ensure_ascii=False, indent=2)
+
+    def _fail(stage_id, row, col, operator=None, persist=True):
         # 登记一次失败：stage_id 已知时按 stage_id 计次（跨位置严格重试），否则按 (row,col) 计次
         key = stage_id if stage_id else ("pos", row, col)
         if count_attempt(attempts, key):
             if stage_id:
                 skip_ids.add(stage_id)
-                add_skip(skip_data, stage_id, operator)
-                save_skip(args.skip_file, skip_data)
+                if persist:
+                    add_skip(skip_data, stage_id, operator)
+                    save_skip(args.skip_file, skip_data)
             skip.add((row, col))
 
     while True:
@@ -351,145 +383,142 @@ def main():
         processed += 1
         y = sc.y(ROW_TAP_Y.get(c["row"], 330))
         rec = {"row": c["row"], "col": c["col"]}
-        # 点卡进详情
-        d.tap(c["x"], y)
-        det = os.path.join(STATE, "_run_det.png")
-        if not wait_screen(d, det, "detail"):
-            rec["error"] = "detail_not_loaded"
-            records.append(rec)
-            _fail(None, c["row"], c["col"])
-            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-            cells = grid_cells(d, gp)
-            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
-                cells = ensure_paradox_grid(d, sc, gp)
-            continue
-        res = run_ocr(det)
-        cn, en = crop_names(det)
-        st = match_operator(cn, en, stages)
-        if st is None:
-            en_key = (en or "").lower().replace(" ", "").replace(".", "").replace("'", "")
-            if en_key in ALIAS_STAGE:
-                st = cat.find(ALIAS_STAGE[en_key])
-        rec.update({"ocr_cn": cn, "ocr_en": en, "operator": st.cat_three if st else None,
-                    "stage_id": st.stage_id if st else None})
-        if not st:
-            rec["error"] = "unmatched_operator"
-            records.append(rec)
-            _fail(None, c["row"], c["col"])
-            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-            cells = grid_cells(d, gp)
-            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
-                cells = ensure_paradox_grid(d, sc, gp)
-            continue
-        if st.stage_id in skip_ids:
-            # 该干员此前已失败 2 次被放弃：不再开打，标记位置跳过
-            rec["error"] = "skip_retry_exhausted"
-            records.append(rec)
-            skip.add((c["row"], c["col"]))
-            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-            cells = grid_cells(d, gp)
-            if not cells:
-                cells = ensure_paradox_grid(d, sc, gp)
-            processed -= 1  # 进详情读出在名单→退回、不开打，不计入 --max 次数
-            continue
-        cid = first_matching_copilot_id(st.stage_id)
-        if not cid:
-            rec["error"] = "no_copilot"
-            records.append(rec)
-            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
-            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-            cells = grid_cells(d, gp)
-            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
-                cells = ensure_paradox_grid(d, sc, gp)
-            continue
-        obj = get_copilot(cid)
-        cache = os.path.join(ROOT, cfg.cache_dir)
-        os.makedirs(cache, exist_ok=True)
-        path = os.path.abspath(os.path.join(cache, f"{cid}.json"))
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        # 找该干员在作业里的技能序号
-        skill = 1
-        for op in obj.get("opers", []):
-            if op.get("name") == st.cat_three:
-                skill = int(op.get("skill", 1) or 1)
-                break
-        rec.update({"copilot_id": cid, "skill": skill})
-
-        # 点详情页「开始模拟」→ 技能弹窗
-        start = find_text(res, "开始模拟", min_x=sc.x(1100), min_y=sc.y(850))
-        if not start:
-            rec["error"] = "no_start_button"
-            records.append(rec)
-            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
-            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-            cells = grid_cells(d, gp)
-            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
-                cells = ensure_paradox_grid(d, sc, gp)
-            continue
-        d.tap(*start)
-        time.sleep(1.4)
-        # 选技能
-        d.tap(sc.x(620), sc.y(SKILL_ROW_Y.get(skill, 170)))
-        time.sleep(0.9)
-        # MAA 打
-        post = os.path.join(STATE, "_run_post.png")
+        # 外层兜底：点卡后到本轮结束的任何意外都不崩整轮，只记一条并回网格继续
         try:
-            runner.run_tasks([("ParadoxCopilot", {"filename": path})])
-            rec["run"] = "done"
-            time.sleep(1.0)
-            rec["success"] = settlement_ok(d, post)
-        except Exception as e:  # noqa: BLE001
-            rec["run"] = "error"
-            rec["error"] = str(e)
-            rec["success"] = False
-        if rec.get("success") is not True:
-            _fail(st.stage_id, c["row"], c["col"], st.cat_three)
-        if rec.get("success") is True and st and st.stage_id in skip_data:
-            # 本次通过 → 从持久名单移除
-            remove_skip(skip_data, st.stage_id)
-            save_skip(args.skip_file, skip_data)
-        back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
-        cells = grid_cells(d, gp)
-        if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
-            cells = ensure_paradox_grid(d, sc, gp)
-        records.append(rec)
+            # 点卡进详情
+            d.tap(c["x"], y)
+            det = os.path.join(STATE, "_run_det.png")
+            if not wait_screen(d, det, "detail"):
+                rec["error"] = "detail_not_loaded"
+                _record_once(rec)
+                _fail(None, c["row"], c["col"])
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            res = run_ocr(det)
+            cn, en = crop_names(det)
+            st = match_operator(cn, en, stages)
+            if st is None:
+                en_key = (en or "").lower().replace(" ", "").replace(".", "").replace("'", "")
+                if en_key in ALIAS_STAGE:
+                    st = cat.find(ALIAS_STAGE[en_key])
+            rec.update({"ocr_cn": cn, "ocr_en": en, "operator": st.cat_three if st else None,
+                        "stage_id": st.stage_id if st else None})
+            if not st:
+                rec["error"] = "unmatched_operator"
+                _record_once(rec)
+                _fail(None, c["row"], c["col"])
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            if st.stage_id in skip_ids:
+                # 该干员此前已失败 2 次被放弃：不再开打，标记位置跳过
+                rec["error"] = "skip_retry_exhausted"
+                _record_once(rec)
+                skip.add((c["row"], c["col"]))
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:
+                    cells = ensure_paradox_grid(d, sc, gp)
+                processed -= 1  # 进详情读出在名单→退回、不开打，不计入 --max 次数
+                continue
+            # 查作业：单卡网络异常只跳过该卡，不崩整轮，也不误记永久跳过
+            try:
+                cid = first_matching_copilot_id(st.stage_id)
+            except Exception as e:
+                rec["error"] = "network:" + str(e)[:160]
+                _record_once(rec)
+                _fail(st.stage_id, c["row"], c["col"], st.cat_three, persist=False)
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            if not cid:
+                rec["error"] = "no_copilot"
+                _record_once(rec)
+                _fail(st.stage_id, c["row"], c["col"], st.cat_three)
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            # 取作业详情：同样单卡网络异常不崩整轮
+            try:
+                obj = get_copilot(cid)
+            except Exception as e:
+                rec["error"] = "network:" + str(e)[:160]
+                _record_once(rec)
+                _fail(st.stage_id, c["row"], c["col"], st.cat_three, persist=False)
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            cache = os.path.join(ROOT, cfg.cache_dir)
+            os.makedirs(cache, exist_ok=True)
+            path = os.path.abspath(os.path.join(cache, f"{cid}.json"))
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=2)
+            # 找该干员在作业里的技能序号
+            skill = 1
+            for op in obj.get("opers", []):
+                if op.get("name") == st.cat_three:
+                    skill = int(op.get("skill", 1) or 1)
+                    break
+            rec.update({"copilot_id": cid, "skill": skill})
 
-    with open(os.path.join(STATE, "_run_result.json"), "w", encoding="utf-8") as f:
-        json.dump({"records": records}, f, ensure_ascii=False, indent=2)
-
-    # 追加持久日志（每跑一个记一条，带时间戳，不覆盖历史）
-    import datetime
-
-    logdir = os.path.join(ROOT, "logs")
-    os.makedirs(logdir, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    jf = os.path.join(logdir, "paradox_runs.jsonl")
-    lf = os.path.join(logdir, "paradox_runs.log")
-    with open(jf, "a", encoding="utf-8") as jfh, open(lf, "a", encoding="utf-8") as lfh:
-        for r in records:
-            entry = {
-                "time": ts,
-                "operator": r.get("operator"),
-                "stage_id": r.get("stage_id"),
-                "copilot_id": r.get("copilot_id"),
-                "skill": r.get("skill"),
-                "success": r.get("success"),
-                "error": r.get("error"),
-            }
-            jfh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            if r.get("success") is True:
-                status = "已完成 ✓"
-            elif r.get("success") is False:
-                status = "未完成 ✗"
-            elif r.get("error"):
-                status = "跳过(" + str(r.get("error")) + ")"
-            else:
-                status = "未完成"
-            lfh.write(
-                f"[{ts}] {r.get('operator') or '?'} | {r.get('stage_id') or '-'} | "
-                f"作业{r.get('copilot_id') or '-'} | 技能{r.get('skill') or '-'} | {status}\n"
-            )
+            # 点详情页「开始模拟」→ 技能弹窗
+            start = find_text(res, "开始模拟", min_x=sc.x(1100), min_y=sc.y(850))
+            if not start:
+                rec["error"] = "no_start_button"
+                _record_once(rec)
+                _fail(st.stage_id, c["row"], c["col"], st.cat_three)
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+                cells = grid_cells(d, gp)
+                if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                    cells = ensure_paradox_grid(d, sc, gp)
+                continue
+            d.tap(*start)
+            time.sleep(1.4)
+            # 选技能
+            d.tap(sc.x(620), sc.y(SKILL_ROW_Y.get(skill, 170)))
+            time.sleep(0.9)
+            # MAA 打
+            post = os.path.join(STATE, "_run_post.png")
+            try:
+                runner.run_tasks([("ParadoxCopilot", {"filename": path})])
+                rec["run"] = "done"
+                time.sleep(1.0)
+                rec["success"] = settlement_ok(d, post)
+            except Exception as e:  # noqa: BLE001
+                rec["run"] = "error"
+                rec["error"] = str(e)
+                rec["success"] = False
+            if rec.get("success") is not True:
+                _fail(st.stage_id, c["row"], c["col"], st.cat_three)
+            if rec.get("success") is True and st and st.stage_id in skip_data:
+                # 本次通过 → 从持久名单移除
+                remove_skip(skip_data, st.stage_id)
+                save_skip(args.skip_file, skip_data)
+            back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+            cells = grid_cells(d, gp)
+            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                cells = ensure_paradox_grid(d, sc, gp)
+            _record_once(rec)
+        except Exception as e:
+            rec["error"] = "unexpected:" + str(e)[:160]
+            _record_once(rec)
+            try:
+                back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
+            except Exception:
+                pass
+            cells = grid_cells(d, gp)
+            continue
 
     runner.close()
     print("DONE records=", len(records))

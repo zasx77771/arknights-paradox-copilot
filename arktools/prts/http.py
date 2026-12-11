@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -36,25 +37,40 @@ def http_get_json(
     params: dict | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     _opener=None,
+    _retries: int = 2,
 ) -> dict:
     """GET 请求并返回完整的信封 dict。
+
+    对 URLError（含包裹在其中的 SSL 错误）做瞬时重试：最多重试 _retries 次
+    （总尝试 _retries + 1 次），每次之间 time.sleep(min(2.0, 0.5 * attempt))。
+    HTTPError 不重试，直接转 PrtsError。
 
     Args:
         url: 绝对 URL（通常以 BASE_URL 拼接）。
         params: 查询参数；列表值会以 doseq 方式展开。
         timeout: 超时秒数。
         _opener: 测试注入；默认 urlopen(req, timeout=timeout)。
+        _retries: URLError 的最大重试次数（向后兼容，默认 2）。
     """
     full_url = _build_url(url, params)
-    req = Request(full_url, method="GET", headers={"User-Agent": "arktools/1.0"})
     opener = _opener if _opener is not None else (lambda r, timeout=DEFAULT_TIMEOUT: urlopen(r, timeout=timeout))
 
-    try:
-        resp = opener(req, timeout)
-    except HTTPError as e:
-        raise PrtsError(f"HTTP 错误：{e.code} {full_url}") from e
-    except URLError as e:
-        raise PrtsError(f"网络错误：{e.reason} {full_url}") from e
+    attempt = 0
+    while True:
+        attempt += 1
+        # 每次尝试重新构造 Request，避免复用已消费的请求对象
+        req = Request(full_url, method="GET", headers={"User-Agent": "arktools/1.0"})
+        try:
+            resp = opener(req, timeout)
+            break
+        except HTTPError as e:
+            # HTTP 非 200 不重试
+            raise PrtsError(f"HTTP 错误：{e.code} {full_url}") from e
+        except URLError as e:
+            # 网络/SSL 错误：可重试
+            if attempt > _retries:
+                raise PrtsError(f"网络错误：{e.reason} {full_url}") from e
+            time.sleep(min(2.0, 0.5 * attempt))
 
     status = getattr(resp, "status", None)
     try:
