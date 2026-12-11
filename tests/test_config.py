@@ -8,6 +8,7 @@ import pathlib
 import shutil
 import unittest
 import uuid
+from unittest import mock
 
 from arktools.config import load_config, ConfigError, Config
 
@@ -84,6 +85,22 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(cfg.dry_run)
         self.assertEqual(cfg.client_type, "Bilibili")
         # 未覆盖的字段用默认
+        self.assertEqual(cfg.address, "127.0.0.1:16384")
+
+    def test_base_dir_config_json_used_when_path_none(self):
+        # path 为 None 时，程序基准目录下的 config.json 应被当作配置文件读取
+        d = _tmpdir(self)
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"address": "1.2.3.4:5555"}, f)
+        with mock.patch("arktools.config.app_base_dir", return_value=d):
+            cfg = load_config(_skip_maa_check=True)
+        self.assertEqual(cfg.address, "1.2.3.4:5555")
+
+    def test_no_config_json_falls_back_to_defaults(self):
+        # 基准目录没有 config.json 时，维持原有默认（源码运行行为不变）
+        d = _tmpdir(self)
+        with mock.patch("arktools.config.app_base_dir", return_value=d):
+            cfg = load_config(_skip_maa_check=True)
         self.assertEqual(cfg.address, "127.0.0.1:16384")
 
 

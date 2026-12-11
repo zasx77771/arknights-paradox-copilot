@@ -13,6 +13,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from arktools.paths import app_base_dir
+
 # 内置默认值（与 config/default.json 保持一致）
 DEFAULTS: dict = {
     "maa_root": r"D:\UserDocuments\Desktop\MAA-v4.10.5-win-x64",
@@ -75,6 +77,13 @@ def load_config(
         _maa_root_override: 仅供测试——强制指定 maa_root（仍会走校验）。
     """
     data = dict(DEFAULTS)
+
+    # path 未显式给出时，尝试使用「程序基准目录」下的 config.json
+    # （打包后即 exe 同级目录；源码运行时仓库根无 config.json，行为保持不变）
+    if path is None:
+        candidate = os.path.join(app_base_dir(), "config.json")
+        if os.path.isfile(candidate):
+            path = candidate
 
     if path is not None:
         raw = _read_json(path)

@@ -1,0 +1,12 @@
+{
+  "maa_root": "CHANGE_ME__MAA安装目录(含MaaCore.dll与resource)",
+  "adb_path": "CHANGE_ME__adb.exe路径(如MuMu自带...\\MuMu\\nx_main\\adb.exe)",
+  "address": "127.0.0.1:16384",
+  "config_name": "MuMuEmulator12",
+  "touch_mode": "maatouch",
+  "client_type": "Official",
+  "dry_run": true,
+  "result_dir": "results",
+  "cache_dir": "cache/copilot",
+  "state_path": "state/paradox_progress.json"
+}

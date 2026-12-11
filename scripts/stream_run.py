@@ -15,13 +15,20 @@ import numpy as np
 from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+# 源码运行时需要把仓库根加入 sys.path 才能导入 arktools；打包（frozen）后由 PyInstaller 负责
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from arktools.paths import app_base_dir  # noqa: E402
+from arktools._version import __version__  # noqa: E402
+
+ROOT = app_base_dir()
 
 from arktools.config import load_config  # noqa: E402
 from arktools.paradox.adb import AdbDriver  # noqa: E402
 from arktools.paradox.geometry import Scale  # noqa: E402
 from arktools.paradox.ocrgrid import run_ocr, analyze_status_grid  # noqa: E402
+from arktools.paradox.nav import decide_nav_action, DANGER_MARKERS  # noqa: E402
 from arktools.prts.level_catalog import load_catalog  # noqa: E402
 from arktools.prts.copilot_repo import first_matching_copilot_id, get_copilot  # noqa: E402
 from arktools.maa.runner import MaaRunner  # noqa: E402
@@ -31,6 +38,9 @@ STATE = os.path.join(ROOT, "state")
 ROW_TAP_Y = {0: 330, 1: 800}
 BACK_XY = (60, 55)
 HOME_XY = (320, 55)
+HOME_ICON_XY = (330, 55)  # 左上「小房子⌂」：从任意界面回主界面（安全兜底用）
+MORE_XY = (1725, 57)  # 干员列表右上「⋯」，打开维度/排序面板
+PANEL_CLOSE_XY = (1830, 45)  # 维度/排序面板右上「✕」关闭
 SKILL_ROW_Y = {1: 170, 2: 510, 3: 850}  # 技能弹窗里第 i 个技能的大致 y（x=620）
 ALIAS_STAGE = {"degenbrecher": "mem_blkkgt_1"}  # 英文名→关卡（英文≠内部代号时兜底，如 锏）
 
@@ -109,6 +119,19 @@ def find_text(res, substr, min_x=None, min_y=None):
     return None
 
 
+def find_text_exact(res, target):
+    """在 OCR 结果里找 strip 后逐字精确匹配 target 的文字框中心；找不到返回 None。
+
+    与 find_text 的包含匹配区分，避免把「干员寻访」误当「干员」按钮。
+    """
+    for box, text, score in res or []:
+        if (text or "").strip() == target:
+            cx = sum(q[0] for q in box) / 4
+            cy = sum(q[1] for q in box) / 4
+            return int(cx), int(cy)
+    return None
+
+
 def settlement_ok(d, png):
     """看结算后界面左下角：已完成→True；未完成/可开始模拟→False；判断不了→None。"""
     d.screencap(png)
@@ -171,8 +194,94 @@ def back_to_grid(d, png, sc):
     return bool(grid_cells(d, png))
 
 
+def ensure_paradox_grid(d, sc, png, tries=15):
+    """从任意页面（主界面 / 设置页 / 详情页 / 未知页）自动导航回「悖论模拟」列表。
+
+    每轮先看当前是否已识别到网格；否则截图 OCR，用 decide_nav_action 决定下一步：
+    点悖论 tab / 点主界面「干员」按钮 / 返回上一级 / 点小房子回主界面 / 安全取消危险弹窗。
+    最多 tries 轮，最后返回网格 cells。
+
+    安全约束（点击白名单）：本函数所有 d.tap 只会点 —— find_text_exact 命中的「干员」、
+    find_text 命中的「悖论模拟」、HOME_ICON_XY（小房子）、MORE_XY（⋯，仅 open_more）、
+    PANEL_CLOSE_XY（✕）、BACK_XY（返回），以及 cancel_danger 里命中的「取消」按钮。
+    绝不点「采购中心 / 干员寻访 / 公开招募 / 寻访一次 / 寻访十次 / 确认支付 / 确认寻访 / 继续支付」。
+    """
+    cells = grid_cells(d, png)
+    danger_rounds = 0  # 连续检测到支付/抽卡弹窗的轮数；非危险动作即清零
+    for _ in range(tries):
+        if cells:  # 已在网格 → 无需导航
+            return cells
+        d.screencap(png)
+        res = run_ocr(png)
+        texts = [t for _b, t, _s in res]
+        action = decide_nav_action(texts, in_grid=bool(cells))
+        if action != "cancel_danger":
+            danger_rounds = 0  # 只要这一轮不是危险弹窗，连续计数就断开
+        if action == "done":
+            return cells
+        if action == "tap_paradox":
+            pt = find_text(res, "悖论模拟")
+            if pt:
+                # OCR 框坐标即截图原坐标（1920x1080），与 d.tap 一致，直接点
+                d.tap(*pt)
+                time.sleep(1.6)
+        elif action == "tap_operator":
+            pt = find_text_exact(res, "干员")
+            if pt:
+                d.tap(*pt)
+                time.sleep(1.8)
+        elif action == "open_more":
+            # 干员列表顶部维度可换但看不到悖论：点右上「⋯」打开维度/排序面板
+            d.tap(*sc.pt(*MORE_XY))
+            time.sleep(1.4)
+        elif action == "select_paradox_close":
+            # 面板已开且含「悖论模拟」行：点该行切维度（面板仍开），再点「✕」关闭
+            pt = find_text(res, "悖论模拟")
+            if pt:
+                # OCR 框坐标即截图原坐标（1920x1080），与 d.tap 一致，直接点
+                d.tap(*pt)
+                time.sleep(1.2)
+            d.tap(*sc.pt(*PANEL_CLOSE_XY))
+            time.sleep(1.2)
+        elif action == "close_panel":
+            # 面板已开但无悖论行：仅关闭面板
+            d.tap(*sc.pt(*PANEL_CLOSE_XY))
+            time.sleep(1.2)
+        elif action == "go_home":
+            # 误入采购中心 / 商店 / 招募 / 任意未知页 → 点左上「小房子⌂」回主界面，
+            # 后续循环会重新判定（主界面 → tap_operator → 干员列表 → …）
+            d.tap(*sc.pt(*HOME_ICON_XY))
+            time.sleep(1.4)
+        elif action == "cancel_danger":
+            # 支付 / 抽卡确认弹窗：安全取消，绝不确认。连续 2 轮消不掉即中止。
+            danger_rounds += 1
+            if danger_rounds > 2:
+                raise RuntimeError("检测到支付/抽卡弹窗，为安全已中止")
+            # 1) 先发系统返回键，尝试关掉一层弹窗
+            d.shell("input", "keyevent", "4")
+            time.sleep(1.0)
+            # 2) 重新截图确认；若仍有危险弹窗，只找「取消」按钮点，绝不点确认/继续/支付/寻访
+            d.screencap(png)
+            res2 = run_ocr(png)
+            still_danger = any(
+                any(m in (t or "") for m in DANGER_MARKERS)
+                for _b, t, _s in (res2 or [])
+            )
+            if still_danger:
+                pt = find_text(res2, "取消")
+                if pt:
+                    d.tap(*pt)
+                    time.sleep(1.0)
+        else:  # "back"：设置页 / 详情页 / 未知页 → 返回上一级
+            d.tap(*sc.pt(*BACK_XY))
+            time.sleep(1.2)
+        cells = grid_cells(d, png)
+    return grid_cells(d, png)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--adb", default=r"D:\Program Files\Netease\MuMu\nx_main\adb.exe")
     ap.add_argument("--serial", default="127.0.0.1:16384")
     ap.add_argument("--max", type=int, default=1)
@@ -195,10 +304,8 @@ def main():
         return
 
     gp = os.path.join(STATE, "_run_grid.png")
-    cells = grid_cells(d, gp)
-    if not cells:  # 不在网格（可能在详情/别处）→ 退回网格
-        back_to_grid(d, gp, sc)
-        cells = grid_cells(d, gp)
+    # 从任意页面（主界面 / 设置页 / 详情页等）自动导航回悖论列表，再取网格
+    cells = ensure_paradox_grid(d, sc, gp)
     if cells and not any(c["status"] == "未通过" for c in cells):  # 整屏已通过→逆序
         tab = find_tab(d)
         if tab:
@@ -224,6 +331,8 @@ def main():
             skip.add((c["row"], c["col"]))
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
+            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                cells = ensure_paradox_grid(d, sc, gp)
             continue
         res = run_ocr(det)
         cn, en = crop_names(det)
@@ -240,6 +349,8 @@ def main():
             skip.add((c["row"], c["col"]))
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
+            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                cells = ensure_paradox_grid(d, sc, gp)
             continue
         cid = first_matching_copilot_id(st.stage_id)
         if not cid:
@@ -248,6 +359,8 @@ def main():
             skip.add((c["row"], c["col"]))
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
+            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                cells = ensure_paradox_grid(d, sc, gp)
             continue
         obj = get_copilot(cid)
         cache = os.path.join(ROOT, cfg.cache_dir)
@@ -271,6 +384,8 @@ def main():
             skip.add((c["row"], c["col"]))
             back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
             cells = grid_cells(d, gp)
+            if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+                cells = ensure_paradox_grid(d, sc, gp)
             continue
         d.tap(*start)
         time.sleep(1.4)
@@ -292,6 +407,8 @@ def main():
             skip.add((c["row"], c["col"]))
         back_to_grid(d, os.path.join(STATE, "_run_back.png"), sc)
         cells = grid_cells(d, gp)
+        if not cells:  # 快速返回失败（可能被弹窗/别处打断）→ 自动导航兜底
+            cells = ensure_paradox_grid(d, sc, gp)
         records.append(rec)
 
     with open(os.path.join(STATE, "_run_result.json"), "w", encoding="utf-8") as f:
